@@ -89,6 +89,8 @@ static std::string ModelStr(G4OpticalSurface* s)
         case glisur:   return "glisur";
         case unified:  return "unified";
         case LUT:      return "LUT";
+        case DAVIS:    return "DAVIS";
+        case dichroic: return "dichroic";
         default:       return "unknown";
     }
 }
@@ -172,6 +174,14 @@ void SurfaceExporter::Export(const std::string& outDir)
             entry["model"]  = ModelStr(osurf);
             entry["finish"] = FinishStr(osurf);
             entry["surf_type"] = TypeStr(osurf);
+            // roughness: Geant4 uses sigma_alpha (rad) for unified, LUT and
+            // DAVIS; polish for glisur and dichroic; the GDML "value" sets
+            // polish for glisur and sigma_alpha otherwise, the other one is 0.
+            // null without an optical surface (Geant4 ignores the surface)
+            entry["sigma_alpha"] = osurf ? json(osurf->GetSigmaAlpha() / rad)
+                                         : json(nullptr);
+            entry["polish"]      = osurf ? json(osurf->GetPolish())
+                                         : json(nullptr);
 
             entry["MPT"] = osurf
                 ? ExportMPT(osurf->GetMaterialPropertiesTable())
@@ -215,6 +225,11 @@ void SurfaceExporter::Export(const std::string& outDir)
             entry["model"]     = ModelStr(osurf);
             entry["finish"]    = FinishStr(osurf);
             entry["surf_type"] = TypeStr(osurf);
+            // roughness, see the border surfaces above
+            entry["sigma_alpha"] = osurf ? json(osurf->GetSigmaAlpha() / rad)
+                                         : json(nullptr);
+            entry["polish"]      = osurf ? json(osurf->GetPolish())
+                                         : json(nullptr);
 
             entry["MPT"] = osurf
                 ? ExportMPT(osurf->GetMaterialPropertiesTable())
