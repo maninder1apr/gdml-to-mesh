@@ -6,6 +6,7 @@
 #include <G4Ellipsoid.hh>
 #include <G4GenericPolycone.hh>
 #include <G4IntersectionSolid.hh>
+#include <G4MultiUnion.hh>
 #include <G4Orb.hh>
 #include <G4Polycone.hh>
 #include <G4Polyhedron.hh>
@@ -23,6 +24,7 @@
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 
+#include <BRepBuilderAPI_GTransform.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
@@ -31,6 +33,9 @@
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 
+#include <BRepGProp.hxx>
+#include <GProp_GProps.hxx>
+
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -38,15 +43,12 @@
 #include <BRepPrimAPI_MakeSphere.hxx>
 #include <BRepPrimAPI_MakeTorus.hxx>
 
-#include <BRep_Builder.hxx>
-
-#include <ShapeFix_Shell.hxx>
+#include <BRep_Tool.hxx>
 #include <ShapeFix_Solid.hxx>
-
-#include <TopAbs_ShapeEnum.hxx>
+#include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopTools_ListOfShape.hxx>
 #include <TopoDS.hxx>
-#include <TopoDS_Compound.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
 #include <TopoDS_Shell.hxx>
@@ -59,11 +61,13 @@
 #include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Dir.hxx>
+#include <gp_GTrsf.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
 #include <iostream>
+#include <string>
 #include <vector>
 
 // ============================================================
@@ -82,88 +86,93 @@ static gp_Trsf BuildTransform(const G4RotationMatrix &rot,
 }
 
 // ============================================================
-// RepairAndSolidify — orient-fix a shell, then promote it to a
-// genuine TopoDS_Solid.
+// helper: planar facets -> closed solid
 //
-// A source tessellated solid can have inconsistently-wound facets
-// (G4's own "negative cubic volume, please check orientation of
-// facets!" warning) — some facets face outward, some inward. Sewing
-// alone does not fix this: BRepAlgoAPI_Fuse/Cut/Common run against
-// an inconsistently-oriented shell/solid lose track of "inside vs
-// outside" and can produce chaotic self-intersecting garbage (this
-// is what turned DynodeSupportStructure into a triangle soup).
-// ShapeFix_Shell re-orients a shell's faces to be mutually
-// consistent; ShapeFix_Solid::SolidFromShell then builds a properly
-// oriented solid from that (and can bridge small gaps). Falls back
-// to the orientation-fixed shell, or the original shape, if either
-// step doesn't produce a solid — never worse than before.
-// ============================================================
-
-static TopoDS_Shape RepairAndSolidify(const TopoDS_Shape &s) {
-  if (s.ShapeType() != TopAbs_SHELL)
-    return s;
-
-  TopoDS_Shell shell = TopoDS::Shell(s);
-
-  Handle(ShapeFix_Shell) shellFix = new ShapeFix_Shell();
-  shellFix->Init(shell);
-  shellFix->Perform();
-  TopoDS_Shape fixed = shellFix->Shell();
-
-  if (fixed.ShapeType() != TopAbs_SHELL)
-    return fixed;
-
-  Handle(ShapeFix_Solid) solidFix = new ShapeFix_Solid();
-  TopoDS_Shape solid = solidFix->SolidFromShell(TopoDS::Shell(fixed));
-  if (!solid.IsNull() && solid.ShapeType() == TopAbs_SOLID)
-    return solid;
-
-  return fixed;
-}
-
-// ============================================================
-// FinishSewn — promote a sewn shell to a genuine TopoDS_Solid.
+// Each facet becomes one face (a non-planar polygon a triangle fan). The
+// sewing tolerance is far below any feature size: neighbouring facets
+// share identical vertices, so only coincident edges must be matched.
 //
-// BRepBuilderAPI_Sewing::SewedShape() only ever returns a bare
-// SHELL (or a COMPOUND of shells, if the facets didn't all join
-// into one connected piece) — never a SOLID. Downstream union/
-// subtraction/intersection run BRepAlgoAPI_Fuse/Cut/Common against
-// this result; feeding those a shell instead of a proper solid is
-// a much more fragile regime and a plausible source of the small
-// unsewn/mismatched edges that showed up as open/non-manifold
-// edges in meshed interfaces (e.g. G4Ellipsoid-derived solids
-// unioned with tubes). Wrapping each closed shell in a properly
-// oriented solid (see RepairAndSolidify) gives later booleans a
-// real, consistently-oriented solid to work with; a shell that
-// can't be repaired falls back to itself unchanged (never worse
-// than before).
+// One closed shell becomes an outward-oriented SOLID; a bare shell has
+// no volume, so Booleans cannot cut it and inside/outside classification
+// is unreliable. Coplanar neighbours are then merged into one face
+// (UnifySameDomain): fewer faces to compare in the interface extraction,
+// same geometry. Anything else is returned as sewn, with a warning.
 // ============================================================
 
-static TopoDS_Shape FinishSewn(BRepBuilderAPI_Sewing &sew) {
-  sew.Perform();
-  TopoDS_Shape sewed = sew.SewedShape();
+static TopoDS_Shape
+SewFacetsToSolid(const std::vector<std::vector<gp_Pnt>> &facets,
+                 const std::string &name) {
+  constexpr double kSewTol = 1e-6; // mm
+  constexpr double kDupTol = 1e-9; // mm
 
-  auto to_solid = [](const TopoDS_Shape &s) -> TopoDS_Shape {
-    return RepairAndSolidify(s);
+  BRepBuilderAPI_Sewing sew(kSewTol);
+  int added = 0, skipped = 0;
+
+  auto add_polygon = [&](const std::vector<gp_Pnt> &pts) -> bool {
+    BRepBuilderAPI_MakePolygon poly;
+    for (const auto &p : pts)
+      poly.Add(p);
+    poly.Close();
+    if (!poly.IsDone())
+      return false;
+    BRepBuilderAPI_MakeFace face(poly.Wire(), Standard_True);
+    if (!face.IsDone())
+      return false;
+    sew.Add(face.Face());
+    ++added;
+    return true;
   };
 
-  if (sewed.ShapeType() == TopAbs_SHELL)
-    return to_solid(sewed);
-
-  if (sewed.ShapeType() == TopAbs_COMPOUND) {
-    BRep_Builder builder;
-    TopoDS_Compound out;
-    builder.MakeCompound(out);
-    bool any = false;
-    for (TopExp_Explorer e(sewed, TopAbs_SHELL); e.More(); e.Next()) {
-      builder.Add(out, to_solid(e.Current()));
-      any = true;
+  for (const auto &raw : facets) {
+    std::vector<gp_Pnt> pts;
+    for (const auto &p : raw)
+      if (pts.empty() || pts.back().Distance(p) > kDupTol)
+        pts.push_back(p);
+    while (pts.size() > 1 && pts.front().Distance(pts.back()) <= kDupTol)
+      pts.pop_back();
+    if (pts.size() < 3) {
+      ++skipped;
+      continue;
     }
-    if (any)
-      return out;
+    if (add_polygon(pts))
+      continue;
+    if (pts.size() == 3) {
+      ++skipped;
+      continue;
+    }
+    // not planar enough for one face: fan triangulation
+    for (size_t k = 1; k + 1 < pts.size(); ++k)
+      if (!add_polygon({pts[0], pts[k], pts[k + 1]}))
+        ++skipped;
+  }
+  if (added == 0)
+    return TopoDS_Shape();
+
+  sew.Perform();
+  TopoDS_Shape sewn = sew.SewedShape();
+
+  int nshell = 0;
+  TopoDS_Shell shell;
+  for (TopExp_Explorer e(sewn, TopAbs_SHELL); e.More(); e.Next()) {
+    shell = TopoDS::Shell(e.Current());
+    ++nshell;
+  }
+  if (nshell != 1 || sew.NbFreeEdges() > 0 || !BRep_Tool::IsClosed(shell)) {
+    std::cout << "SewFacetsToSolid: " << name << " is not one closed shell ("
+              << nshell << " shell(s), " << sew.NbFreeEdges()
+              << " free edge(s), " << skipped
+              << " degenerate facet(s)); keeping the sewn faces, NOT a solid"
+              << std::endl;
+    return sewn;
   }
 
-  return sewed;
+  TopoDS_Shape result = ShapeFix_Solid().SolidFromShell(shell);
+  ShapeUpgrade_UnifySameDomain unify(result, Standard_True, Standard_True,
+                                     Standard_False);
+  unify.Build();
+  if (!unify.Shape().IsNull())
+    result = unify.Shape();
+  return result;
 }
 
 // ============================================================
@@ -265,11 +274,11 @@ TopoDS_Shape SolidConverter::Convert(G4VSolid *solid) {
 
   // ── generic polycone ─────────────────────────────────────
   if (auto *poly = dynamic_cast<G4GenericPolycone *>(solid))
-    return ConvertGenericPolycone(poly);
+    return ConvertPolycone(poly);
 
-  // ── ellipsoid → G4 polyhedron fallback ───────────────────
+  // ── ellipsoid ────────────────────────────────────────────
   if (auto *ell = dynamic_cast<G4Ellipsoid *>(solid))
-    return ConvertViaPolyhedron(ell);
+    return ConvertEllipsoid(ell);
 
   // ── torus ────────────────────────────────────────────────
   if (auto *tor = dynamic_cast<G4Torus *>(solid))
@@ -291,9 +300,11 @@ TopoDS_Shape SolidConverter::Convert(G4VSolid *solid) {
   if (auto *disp = dynamic_cast<G4DisplacedSolid *>(solid))
     return ConvertDisplaced(disp);
 
-  // ── universal fallback: G4 polyhedron tessellation ───────
-  // Handles G4TessellatedSolid, any future solid types, and
-  // anything not explicitly listed above.
+  // ── multi-union ──────────────────────────────────────────
+  if (auto *multi = dynamic_cast<G4MultiUnion *>(solid))
+    return ConvertMultiUnion(multi);
+
+  // ── fallback: tessellated solids and all other types ─────
   TopoDS_Shape fallback = ConvertViaPolyhedron(solid);
   if (!fallback.IsNull())
     return fallback;
@@ -304,12 +315,9 @@ TopoDS_Shape SolidConverter::Convert(G4VSolid *solid) {
 }
 
 // ============================================================
-// ConvertViaPolyhedron
-//
-// Universal fallback: uses G4VSolid::GetPolyhedron() to
-// tessellate any solid Geant4 can render — G4Ellipsoid,
-// G4Polycone in boolean chains, G4TessellatedSolid, etc.
-// Builds an OCC sewn shell from the triangular facets.
+// ConvertViaPolyhedron: facets of a G4TessellatedSolid, or of
+// G4VSolid::GetPolyhedron() for any other type, sewn by
+// SewFacetsToSolid. Curved faces are approximated.
 // ============================================================
 
 TopoDS_Shape SolidConverter::ConvertViaPolyhedron(G4VSolid *solid) {
@@ -318,48 +326,19 @@ TopoDS_Shape SolidConverter::ConvertViaPolyhedron(G4VSolid *solid) {
 
   // ── G4TessellatedSolid: exact CAD facets, no approximation ──
   if (auto *tess = dynamic_cast<G4TessellatedSolid *>(solid)) {
-    BRepBuilderAPI_Sewing sew;
-    sew.SetTolerance(1e-3);
-    bool any = false;
-
+    std::vector<std::vector<gp_Pnt>> facets;
     for (int i = 0; i < tess->GetNumberOfFacets(); ++i) {
       const G4VFacet *f = tess->GetFacet(i);
       if (!f || f->GetNumberOfVertices() < 3)
         continue;
-
-      auto v = [&](int k) -> gp_Pnt {
+      std::vector<gp_Pnt> pts;
+      for (int k = 0; k < f->GetNumberOfVertices(); ++k) {
         G4ThreeVector p = f->GetVertex(k);
-        return gp_Pnt(p.x() / mm, p.y() / mm, p.z() / mm);
-      };
-
-      // Fan triangulation from vertex 0
-      for (int k = 1; k + 1 < f->GetNumberOfVertices(); ++k) {
-        gp_Pnt p0 = v(0), p1 = v(k), p2 = v(k + 1);
-        if (p0.Distance(p1) < 1e-9 || p1.Distance(p2) < 1e-9 ||
-            p0.Distance(p2) < 1e-9)
-          continue;
-        try {
-          BRepBuilderAPI_MakePolygon tri;
-          tri.Add(p0);
-          tri.Add(p1);
-          tri.Add(p2);
-          tri.Close();
-          if (!tri.IsDone())
-            continue;
-          BRepBuilderAPI_MakeFace face(tri.Wire(), true);
-          if (!face.IsDone())
-            continue;
-          sew.Add(face.Face());
-          any = true;
-        } catch (...) {
-          continue;
-        }
+        pts.emplace_back(p.x() / mm, p.y() / mm, p.z() / mm);
       }
+      facets.push_back(std::move(pts));
     }
-
-    if (!any)
-      return TopoDS_Shape();
-    return FinishSewn(sew);
+    return SewFacetsToSolid(facets, solid->GetName());
   }
 
   // ── General case: G4Polyhedron tessellation ──────────────
@@ -372,155 +351,152 @@ TopoDS_Shape SolidConverter::ConvertViaPolyhedron(G4VSolid *solid) {
     return TopoDS_Shape();
   }
 
-  BRepBuilderAPI_Sewing sew;
-  sew.SetTolerance(1e-3);
-  bool any = false;
-
-  // GetNextFacet fills nodes[0..n-1] with face vertex positions.
-  // Returns false for the last face — so we loop until it returns false,
-  // processing that last face too.
+  // GetNextFacet fills nodes[0..n-1] (n = 3 or 4) and returns false for
+  // the last facet, which is processed as well
+  std::vector<std::vector<gp_Pnt>> facets;
   G4int nVerts;
   G4Point3D nodes[4];
-  G4bool notLast = true;
   while (true) {
-    notLast = poly->GetNextFacet(nVerts, nodes);
-
-    // Fan triangulation from vertex 0
-    for (int k = 1; k + 1 < nVerts; ++k) {
-      gp_Pnt p0(nodes[0].x() / mm, nodes[0].y() / mm, nodes[0].z() / mm);
-      gp_Pnt p1(nodes[k].x() / mm, nodes[k].y() / mm, nodes[k].z() / mm);
-      gp_Pnt p2(nodes[k + 1].x() / mm, nodes[k + 1].y() / mm,
-                nodes[k + 1].z() / mm);
-      if (p0.Distance(p1) < 1e-9 || p1.Distance(p2) < 1e-9 ||
-          p0.Distance(p2) < 1e-9)
-        continue;
-      try {
-        BRepBuilderAPI_MakePolygon tri;
-        tri.Add(p0);
-        tri.Add(p1);
-        tri.Add(p2);
-        tri.Close();
-        if (!tri.IsDone())
-          continue;
-        BRepBuilderAPI_MakeFace face(tri.Wire(), true);
-        if (!face.IsDone())
-          continue;
-        sew.Add(face.Face());
-        any = true;
-      } catch (...) {
-        continue;
-      }
-    }
-
+    G4bool notLast = poly->GetNextFacet(nVerts, nodes);
+    std::vector<gp_Pnt> pts;
+    for (int k = 0; k < nVerts; ++k)
+      pts.emplace_back(nodes[k].x() / mm, nodes[k].y() / mm, nodes[k].z() / mm);
+    facets.push_back(std::move(pts));
     if (!notLast)
       break;
   }
-
-  if (!any)
-    return TopoDS_Shape();
-  return FinishSewn(sew);
+  return SewFacetsToSolid(facets, solid->GetName());
 }
 
 // ============================================================
-// G4Polycone — build closed rz profile and revolve
+// G4Polycone and G4GenericPolycone — revolve the (r, z) outline
+//
+// Both store their cross section as the closed polygon of (r, z) corners
+// that Geant4 navigates, whichever constructor was used (template: the
+// two classes share no base class with these getters).
+//
+// The polygon becomes a planar FACE in the xz plane, whose revolution is
+// a closed SOLID. (Revolving only the wire would give a shell, which
+// Booleans cannot cut properly.) Consecutive duplicate corners are
+// dropped; edges on the axis collapse during the revolve. A partial
+// polycone is revolved by dphi from phi = 0, then rotated by sphi.
 // ============================================================
 
-TopoDS_Shape SolidConverter::ConvertPolycone(G4Polycone *solid) {
-  const G4PolyconeHistorical *params = solid->GetOriginalParameters();
-  int n = params->Num_z_planes;
-  if (n < 2)
-    return TopoDS_Shape();
+template <class PolyconeT>
+TopoDS_Shape SolidConverter::ConvertPolycone(PolyconeT *solid) {
+  constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+  constexpr double kTol = 1e-9; // mm
 
-  std::vector<double> zv(n), rminv(n), rmaxv(n);
-  for (int i = 0; i < n; ++i) {
-    zv[i] = params->Z_values[i] / mm;
-    rminv[i] = params->Rmin[i] / mm;
-    rmaxv[i] = params->Rmax[i] / mm;
+  std::vector<gp_Pnt> pts;
+  for (int i = 0; i < solid->GetNumRZCorner(); ++i) {
+    auto c = solid->GetCorner(i);
+    gp_Pnt p(c.r / mm, 0.0, c.z / mm);
+    if (!pts.empty() && pts.back().Distance(p) < kTol)
+      continue;
+    pts.push_back(p);
+  }
+  while (pts.size() > 1 && pts.front().Distance(pts.back()) < kTol)
+    pts.pop_back();
+  if (pts.size() < 3) {
+    std::cout << "ConvertPolycone: degenerate outline of " << solid->GetName()
+              << " (" << pts.size() << " distinct corners)" << std::endl;
+    return TopoDS_Shape();
   }
 
-  BRepBuilderAPI_MakeWire wb;
-  auto addSeg = [&](double r1, double z1, double r2, double z2) {
-    if (std::abs(r1 - r2) < 1e-12 && std::abs(z1 - z2) < 1e-12)
-      return;
-    wb.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(r1, 0, z1), gp_Pnt(r2, 0, z2)));
-  };
-
-  for (int i = 0; i < n - 1; ++i)
-    addSeg(rmaxv[i], zv[i], rmaxv[i + 1], zv[i + 1]);
-  addSeg(rmaxv[n - 1], zv[n - 1], rminv[n - 1], zv[n - 1]);
-  for (int i = n - 1; i > 0; --i)
-    addSeg(rminv[i], zv[i], rminv[i - 1], zv[i - 1]);
-  addSeg(rminv[0], zv[0], rmaxv[0], zv[0]);
-
-  if (!wb.IsDone())
+  BRepBuilderAPI_MakePolygon polygon;
+  for (const auto &p : pts)
+    polygon.Add(p);
+  polygon.Close();
+  if (!polygon.IsDone()) {
+    std::cout << "ConvertPolycone: cannot build the outline of "
+              << solid->GetName() << std::endl;
     return TopoDS_Shape();
+  }
+
+  BRepBuilderAPI_MakeFace face(polygon.Wire(), Standard_True);
+  if (!face.IsDone()) {
+    std::cout << "ConvertPolycone: outline of " << solid->GetName()
+              << " is not a valid planar face" << std::endl;
+    return TopoDS_Shape();
+  }
 
   double sphi = solid->GetStartPhi();
   double dphi = solid->GetEndPhi() - sphi;
-  constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
-  bool full = (dphi >= kTwoPi - 1e-9);
-
+  bool full = (dphi <= 0.0) || (dphi >= kTwoPi - 1e-9);
   gp_Ax1 axis(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
-  return BRepPrimAPI_MakeRevol(wb.Wire(), axis, full ? kTwoPi : dphi).Shape();
-}
-
-// ============================================================
-// generic polycone
-// ============================================================
-
-TopoDS_Shape SolidConverter::ConvertGenericPolycone(G4GenericPolycone *solid) {
-  int n = solid->GetNumRZCorner();
-  if (n < 2)
+  BRepPrimAPI_MakeRevol revol(face.Face(), axis, full ? kTwoPi : dphi);
+  if (!revol.IsDone()) {
+    std::cout << "ConvertPolycone: revolution of " << solid->GetName()
+              << " failed" << std::endl;
     return TopoDS_Shape();
-
-  BRepBuilderAPI_MakeWire wb;
-  for (int i = 0; i < n - 1; ++i) {
-    auto p1g = solid->GetCorner(i);
-    auto p2g = solid->GetCorner(i + 1);
-    double r1 = p1g.r / mm, z1 = p1g.z / mm;
-    double r2 = p2g.r / mm, z2 = p2g.z / mm;
-
-    // Skip segments too short to be a meaningful edge. Seen in
-    // practice (legend-1000's outer cryostat profile): consecutive
-    // rz-points as little as 2 PICOMETERS apart -- far below OCC's own
-    // confusion tolerance (~1e-7mm), yet BRepBuilderAPI_MakeEdge still
-    // reports IsDone()==true for them (its own success check isn't a
-    // reliable filter here). Passing such a practically-zero-length
-    // edge into the wire doesn't fail until BRepSweep_Rotation
-    // processes it much later, deep inside BRepPrimAPI_MakeRevol
-    // (BRepAdaptor_Curve::Initialize throws Standard_NullObject there,
-    // far from the actual cause) -- so filter by distance explicitly,
-    // well above OCC's confusion tolerance, rather than trusting
-    // MakeEdge's own IsDone().
-    constexpr double kMinSegLen = 1e-6; // mm
-    if (std::hypot(r1 - r2, z1 - z2) < kMinSegLen)
-      continue;
-
-    BRepBuilderAPI_MakeEdge edgeMaker(gp_Pnt(r1, 0.0, z1),
-                                      gp_Pnt(r2, 0.0, z2));
-    if (!edgeMaker.IsDone())
-      continue;
-    wb.Add(edgeMaker.Edge());
   }
 
-  if (!wb.IsDone())
-    return TopoDS_Shape();
+  // a clockwise outline gives an inside-out solid (negative volume)
+  TopoDS_Shape shape = revol.Shape();
+  GProp_GProps props;
+  BRepGProp::VolumeProperties(shape, props);
+  if (props.Mass() < 0.0)
+    shape.Reverse();
 
-  double sphi = solid->GetStartPhi();
-  double dphi = solid->GetEndPhi() - sphi;
-  constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
-  bool full = (dphi >= kTwoPi - 1e-9);
-
-  gp_Ax1 axis(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
-  return BRepPrimAPI_MakeRevol(wb.Wire(), axis, full ? kTwoPi : dphi);
+  if (!full && std::abs(sphi) > 0.0) {
+    gp_Trsf rot;
+    rot.SetRotation(axis, sphi);
+    shape = BRepBuilderAPI_Transform(shape, rot, Standard_True).Shape();
+  }
+  return shape;
 }
 
+template TopoDS_Shape SolidConverter::ConvertPolycone(G4Polycone *);
+template TopoDS_Shape SolidConverter::ConvertPolycone(G4GenericPolycone *);
+
 // ============================================================
-// G4Ellipsoid — routed through G4 polyhedron tessellation
+// G4Ellipsoid — unit sphere scaled to the semi-axes, cut in z
+//
+// The non-uniform scaling (gp_GTrsf) turns the sphere into a rational
+// B-spline surface, which is exact; the result is a closed solid.
+// GetZBottomCut()/GetZTopCut() are the effective cuts (Geant4 already
+// clamped them to [-dz, dz]). A side is only cut if its cut lies inside
+// the ellipsoid; a box just touching the pole is a needless degeneracy.
 // ============================================================
 
 TopoDS_Shape SolidConverter::ConvertEllipsoid(G4Ellipsoid *solid) {
-  return ConvertViaPolyhedron(solid);
+  const double dx = solid->GetDx() / mm;
+  const double dy = solid->GetDy() / mm;
+  const double dz = solid->GetDz() / mm;
+  const double zb = solid->GetZBottomCut() / mm;
+  const double zt = solid->GetZTopCut() / mm;
+  constexpr double kTol = 1e-9; // mm
+
+  gp_GTrsf scale;
+  scale.SetValue(1, 1, dx);
+  scale.SetValue(2, 2, dy);
+  scale.SetValue(3, 3, dz);
+  BRepBuilderAPI_GTransform stretch(BRepPrimAPI_MakeSphere(1.0).Shape(), scale,
+                                    Standard_True);
+  if (!stretch.IsDone()) {
+    std::cout << "ConvertEllipsoid: scaling the sphere failed for "
+              << solid->GetName() << std::endl;
+    return TopoDS_Shape();
+  }
+  TopoDS_Shape shape = stretch.Shape();
+
+  bool cut_bottom = zb > -dz + kTol;
+  bool cut_top = zt < dz - kTol;
+  if (!cut_bottom && !cut_top)
+    return shape;
+
+  // box reaching past the ellipsoid in x, y and on the uncut side in z
+  const double margin = 1.0; // mm
+  gp_Pnt lo(-dx - margin, -dy - margin, cut_bottom ? zb : -dz - margin);
+  gp_Pnt hi(dx + margin, dy + margin, cut_top ? zt : dz + margin);
+  BRepAlgoAPI_Common common(shape, BRepPrimAPI_MakeBox(lo, hi).Shape());
+  common.Build();
+  if (!common.IsDone() || common.Shape().IsNull()) {
+    std::cout << "ConvertEllipsoid: z cuts failed for " << solid->GetName()
+              << std::endl;
+    return TopoDS_Shape();
+  }
+  return common.Shape();
 }
 
 // ============================================================
@@ -552,29 +528,27 @@ TopoDS_Shape SolidConverter::ConvertTorus(G4Torus *solid) {
 // ============================================================
 
 TopoDS_Shape SolidConverter::ConvertUnion(G4UnionSolid *solid) {
-  auto left = Convert(solid->GetConstituentSolid(0));
-  auto right = Convert(solid->GetConstituentSolid(1));
+  // Failures give a null shape with a message (the volume is skipped
+  // visibly), as in ConvertMultiUnion. One part alone would lose
+  // geometry; a compound of both overlapping parts is no valid solid
+  // (every Boolean on it is undefined, inner faces become interfaces).
+  TopoDS_Shape part[2];
+  for (int i = 0; i < 2; ++i) {
+    part[i] = Convert(solid->GetConstituentSolid(i));
+    if (part[i].IsNull()) {
+      std::cout << "ConvertUnion: constituent " << i << " of "
+                << solid->GetName() << " could not be converted" << std::endl;
+      return TopoDS_Shape();
+    }
+  }
 
-  // If either part failed, return what we have rather than null
-  if (left.IsNull() && right.IsNull())
-    return TopoDS_Shape();
-  if (left.IsNull())
-    return right;
-  if (right.IsNull())
-    return left;
-
-  BRepAlgoAPI_Fuse fuse(left, right);
+  BRepAlgoAPI_Fuse fuse(part[0], part[1]);
   fuse.SetFuzzyValue(1e-4);
   fuse.Build();
   if (!fuse.IsDone() || fuse.Shape().IsNull()) {
-    // Return compound of both parts — not a true boolean
-    // but preserves all geometry for meshing purposes
-    BRep_Builder builder;
-    TopoDS_Compound compound;
-    builder.MakeCompound(compound);
-    builder.Add(compound, left);
-    builder.Add(compound, right);
-    return compound;
+    std::cout << "ConvertUnion: fusing the constituents of " << solid->GetName()
+              << " failed" << std::endl;
+    return TopoDS_Shape();
   }
   return fuse.Shape();
 }
@@ -587,7 +561,7 @@ TopoDS_Shape SolidConverter::ConvertSubtraction(G4SubtractionSolid *solid) {
   auto left = Convert(solid->GetConstituentSolid(0));
   auto right = Convert(solid->GetConstituentSolid(1));
 
-  // If subtrahend failed, return base shape uncut
+  // a failed subtrahend or cut leaves the base shape uncut
   if (left.IsNull())
     return TopoDS_Shape();
   if (right.IsNull())
@@ -630,4 +604,49 @@ TopoDS_Shape SolidConverter::ConvertDisplaced(G4DisplacedSolid *solid) {
   gp_Trsf trsf =
       BuildTransform(solid->GetObjectRotation(), solid->GetObjectTranslation());
   return shape.Moved(TopLoc_Location(trsf));
+}
+// ============================================================
+// G4MultiUnion — convert and place every constituent, fuse all in one
+// Boolean, merge the coplanar faces left where constituents meet. (The
+// polyhedron fallback would give a faceted shell that other Booleans
+// cannot cut.)
+// ============================================================
+
+TopoDS_Shape SolidConverter::ConvertMultiUnion(G4MultiUnion *solid) {
+  TopTools_ListOfShape parts;
+  for (int i = 0; i < solid->GetNumberOfSolids(); ++i) {
+    TopoDS_Shape part = Convert(solid->GetSolid(i));
+    if (part.IsNull()) {
+      std::cout << "ConvertMultiUnion: constituent " << i << " of "
+                << solid->GetName() << " could not be converted" << std::endl;
+      return TopoDS_Shape();
+    }
+    const G4Transform3D &t = solid->GetTransformation(i);
+    gp_Trsf trsf = BuildTransform(t.getRotation(), t.getTranslation());
+    parts.Append(part.Moved(TopLoc_Location(trsf)));
+  }
+  if (parts.IsEmpty())
+    return TopoDS_Shape();
+  if (parts.Extent() == 1)
+    return parts.First();
+
+  TopTools_ListOfShape args, tools;
+  args.Append(parts.First());
+  for (auto it = ++parts.cbegin(); it != parts.cend(); ++it)
+    tools.Append(*it);
+  BRepAlgoAPI_Fuse fuse;
+  fuse.SetArguments(args);
+  fuse.SetTools(tools);
+  fuse.SetFuzzyValue(1e-4);
+  fuse.Build();
+  if (!fuse.IsDone() || fuse.Shape().IsNull()) {
+    std::cout << "ConvertMultiUnion: fusing the constituents of "
+              << solid->GetName() << " failed" << std::endl;
+    return TopoDS_Shape();
+  }
+
+  ShapeUpgrade_UnifySameDomain unify(fuse.Shape(), Standard_True, Standard_True,
+                                     Standard_False);
+  unify.Build();
+  return unify.Shape().IsNull() ? fuse.Shape() : unify.Shape();
 }
