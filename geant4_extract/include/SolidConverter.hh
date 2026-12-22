@@ -4,6 +4,7 @@
 
 #include <G4GenericPolycone.hh>
 #include <G4IntersectionSolid.hh>
+#include <G4MultiUnion.hh>
 #include <G4Orb.hh>
 #include <G4Polycone.hh>
 #include <G4Ellipsoid.hh>
@@ -22,18 +23,22 @@ public:
 
     TopoDS_Shape Convert(G4VSolid* solid);
 
-    // Universal fallback: uses G4VSolid::GetPolyhedron() to tessellate
-    // any solid Geant4 can render — ellipsoids, polycones, boolean chains,
-    // tessellated solids. Returns null only if G4 itself cannot tessellate.
+    // Fallback for tessellated solids and every type without a native
+    // converter: the facets (G4Polyhedron for the latter) sewn into a closed
+    // solid; exact for planar faces only. Falls back to the sewn faces with
+    // a warning if they do not close; null if G4 cannot tessellate.
     TopoDS_Shape ConvertViaPolyhedron(G4VSolid* solid);
 
     // Native OCC converters (fast, exact)
-    TopoDS_Shape ConvertGenericPolycone(G4GenericPolycone* solid);
-    TopoDS_Shape ConvertPolycone(G4Polycone* solid);
+    // G4Polycone and G4GenericPolycone (both instantiated in the .cc):
+    // revolves the (r, z) outline Geant4 navigates into a solid
+    template <class PolyconeT>
+    TopoDS_Shape ConvertPolycone(PolyconeT* solid);
     TopoDS_Shape ConvertEllipsoid(G4Ellipsoid* solid);
     TopoDS_Shape ConvertTorus(G4Torus* solid);
     TopoDS_Shape ConvertUnion(G4UnionSolid* solid);
     TopoDS_Shape ConvertIntersection(G4IntersectionSolid* solid);
     TopoDS_Shape ConvertDisplaced(G4DisplacedSolid* solid);
+    TopoDS_Shape ConvertMultiUnion(G4MultiUnion* solid);
     TopoDS_Shape ConvertSubtraction(G4SubtractionSolid* solid);
 };
