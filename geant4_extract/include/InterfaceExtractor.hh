@@ -1,7 +1,6 @@
 #pragma once
 
 #include "DetectorAssembly.hh"
-#include <TopoDS_Face.hxx>
 
 #include <map>
 #include <string>
@@ -15,11 +14,4 @@ public:
 
   void WriteInterfacesJSON(const DetectorAssembly &assembly,
                            const std::string &outDir);
-};
-
-struct FaceContact {
-  TopoDS_Face face;
-
-  const VolumeInstance *inside;
-  const VolumeInstance *outside;
 };
